@@ -1,8 +1,12 @@
 import csv
+import base64
+import hashlib
+import hmac
 import io
 import json
 import os
 import re
+import time
 import zipfile
 from functools import lru_cache
 from itertools import chain
@@ -12,7 +16,7 @@ from xml.etree.ElementTree import ParseError
 
 import joblib
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
@@ -35,6 +39,10 @@ MAX_SENSOR_UPLOAD_BYTES = 4 * 1024 * 1024
 MAX_SENSOR_ROWS         = 100_000
 SENSOR_PREVIEW_ROWS     = 8
 LOW_CONF_THRESHOLD      = 0.60
+STREAM_MAX_MESSAGE_BYTES = 256 * 1024
+JWT_SECRET              = os.getenv("JWT_SECRET", "")
+JWT_ISSUER              = "uci-har-realtime"
+JWT_TTL_SECONDS         = int(os.getenv("JWT_TTL_SECONDS", "3600"))
 CLASS_NAMES             = ["WALKING", "WALKING_UPSTAIRS", "WALKING_DOWNSTAIRS",
                             "SITTING", "STANDING", "LAYING"]
 SENSOR_FILE_TYPES       = {
@@ -207,6 +215,65 @@ def predict_bundle(bundle: Dict[str, Any], features: np.ndarray) -> List[Dict[st
             "probabilities":  prob_dict,
         })
     return results
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def create_access_token(subject: str, role: str, expires_in: int = JWT_TTL_SECONDS) -> str:
+    """Create a compact HS256 JWT without adding a runtime dependency."""
+    if not JWT_SECRET:
+        raise RuntimeError("JWT_SECRET has not been configured.")
+    now = int(time.time())
+    header = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    payload = _b64url_encode(json.dumps({
+        "sub": subject, "role": role, "iss": JWT_ISSUER,
+        "iat": now, "exp": now + expires_in,
+    }, separators=(",", ":")).encode())
+    signed = f"{header}.{payload}".encode("ascii")
+    signature = _b64url_encode(hmac.new(JWT_SECRET.encode("utf-8"), signed, hashlib.sha256).digest())
+    return f"{header}.{payload}.{signature}"
+
+
+def verify_access_token(token: str, allowed_roles: tuple[str, ...] = ("viewer", "operator", "admin")) -> Dict[str, Any]:
+    """Validate an HS256 JWT and enforce the allowed application roles.
+
+    When JWT_SECRET is absent the app deliberately runs in local-demo mode.
+    Set JWT_SECRET in any shared/deployed environment to require a token.
+    """
+    if not JWT_SECRET:
+        return {"sub": "local-demo", "role": "admin"}
+    try:
+        header, payload, signature = token.split(".")
+        signed = f"{header}.{payload}".encode("ascii")
+        expected = _b64url_encode(hmac.new(JWT_SECRET.encode("utf-8"), signed, hashlib.sha256).digest())
+        if not hmac.compare_digest(signature, expected):
+            raise ValueError("signature")
+        claims = json.loads(_b64url_decode(payload))
+        if claims.get("iss") != JWT_ISSUER or int(claims.get("exp", 0)) < time.time():
+            raise ValueError("expired or wrong issuer")
+        if claims.get("role") not in allowed_roles:
+            raise ValueError("role")
+        return claims
+    except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("JWT is invalid, expired, or lacks the required role.") from exc
+
+
+def stream_features(value: Any) -> np.ndarray:
+    if not isinstance(value, list) or len(value) != FEATURE_COUNT:
+        raise ValueError(f"features must be an array of exactly {FEATURE_COUNT} numbers.")
+    try:
+        features = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("features must contain only numbers.") from exc
+    if not np.isfinite(features).all():
+        raise ValueError("features must not contain NaN or Infinity.")
+    return features.reshape(1, FEATURE_COUNT)
 
 
 def calc_metrics(true_labels: List[str], pred_labels: List[str],
@@ -630,6 +697,81 @@ class PredictTextInput(BaseModel):
     text:        str
     model_type:  str = "both"
     true_label:  Optional[str] = None
+
+
+class TokenInput(BaseModel):
+    username: str
+    password: str
+    role: str = "operator"
+
+
+@app.post("/api/auth/token")
+def issue_token(payload: TokenInput):
+    """Issue a development token from credentials supplied through environment variables.
+
+    Configure API_USERNAME, API_PASSWORD, and JWT_SECRET before exposing this route.
+    Roles are deliberately constrained to the three RBAC roles used by the app.
+    """
+    configured_user = os.getenv("API_USERNAME")
+    configured_password = os.getenv("API_PASSWORD")
+    if not JWT_SECRET or not configured_user or not configured_password:
+        raise HTTPException(503, "JWT authentication is not configured on this server.")
+    if not (hmac.compare_digest(payload.username, configured_user)
+            and hmac.compare_digest(payload.password, configured_password)):
+        raise HTTPException(401, "Invalid username or password.")
+    if payload.role not in {"viewer", "operator", "admin"}:
+        raise HTTPException(422, "role must be viewer, operator, or admin.")
+    return {
+        "access_token": create_access_token(payload.username, payload.role),
+        "token_type": "bearer",
+        "expires_in": JWT_TTL_SECONDS,
+        "role": payload.role,
+    }
+
+
+@app.websocket("/ws/predict")
+async def predict_stream(websocket: WebSocket):
+    """Bidirectional realtime inference for pre-extracted UCI-HAR feature windows.
+
+    Client message: {"features": [561 finite numbers], "model_type": "mlp"|"lr"}
+    The optional query parameter `token` is required only when JWT_SECRET is set.
+    """
+    token = websocket.query_params.get("token", "")
+    try:
+        claims = verify_access_token(token, ("operator", "admin"))
+    except ValueError as exc:
+        await websocket.close(code=1008, reason=str(exc))
+        return
+
+    await websocket.accept()
+    await websocket.send_json({
+        "type": "ready", "feature_count": FEATURE_COUNT,
+        "models": sorted(get_model_bundles().keys()), "role": claims["role"],
+    })
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            if len(raw.encode("utf-8")) > STREAM_MAX_MESSAGE_BYTES:
+                await websocket.send_json({"type": "error", "detail": "Message is too large."})
+                continue
+            try:
+                payload = json.loads(raw)
+                features = stream_features(payload.get("features"))
+                model_type = str(payload.get("model_type", "mlp")).lower()
+                if model_type not in {"mlp", "lr"}:
+                    raise ValueError("model_type must be mlp or lr for streaming.")
+                bundles = get_model_bundles()
+                if model_type not in bundles:
+                    raise ValueError(f"Model '{model_type}' is not available.")
+                result = predict_bundle(bundles[model_type], features)[0]
+                await websocket.send_json({
+                    "type": "prediction", "request_id": payload.get("request_id"),
+                    "model_type": model_type, "result": result,
+                })
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                await websocket.send_json({"type": "error", "detail": str(exc)})
+    except WebSocketDisconnect:
+        pass
 
 
 @app.post("/api/predict-text")

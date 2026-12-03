@@ -639,6 +639,7 @@
 
         <div class="btn-row">
           <button id="btn-predict-text" class="btn btn-primary">🔍 Kiểm tra & Dự đoán</button>
+          <button id="btn-stream-text" type="button" class="btn btn-secondary">📡 Dự đoán qua WebSocket</button>
           <span id="text-validate-status" style="font-size: 13px;"></span>
         </div>
 
@@ -1397,6 +1398,55 @@
         btn.disabled = false;
         btn.textContent = "🔍 Kiểm tra & Dự đoán";
       }
+    });
+
+    document.getElementById("btn-stream-text").addEventListener("click", () => {
+      const text = textInput.value.trim();
+      const streamButton = document.getElementById("btn-stream-text");
+      textAlertBox.replaceChildren();
+      if (!text) {
+        textAlertBox.innerHTML = `<div class="alert alert-error">Vui lòng dán vector 561 số trước khi gửi qua WebSocket.</div>`;
+        return;
+      }
+
+      const values = text.split(/[\s,;]+/).filter(Boolean).map(Number);
+      if (values.length !== 561 || values.some((value) => !Number.isFinite(value))) {
+        textAlertBox.innerHTML = `<div class="alert alert-error">WebSocket yêu cầu đúng 561 số hữu hạn.</div>`;
+        return;
+      }
+
+      const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+      const socket = new WebSocket(`${protocol}//${location.host}/ws/predict`);
+      streamButton.disabled = true;
+      streamButton.textContent = "Đang kết nối WebSocket...";
+      socket.onopen = () => {
+        socket.send(JSON.stringify({
+          request_id: `web-${Date.now()}`,
+          features: values,
+          model_type: document.getElementById("text-model-select").value === "lr" ? "lr" : "mlp",
+        }));
+      };
+      socket.onmessage = (event) => {
+        const message = JSON.parse(event.data);
+        if (message.type === "ready") return;
+        socket.close();
+        if (message.type === "error") {
+          textAlertBox.innerHTML = `<div class="alert alert-error">❌ ${message.detail}</div>`;
+          return;
+        }
+        const result = message.result;
+        document.getElementById("text-result-box").hidden = false;
+        updateModelCard("text-mlp", message.model_type === "mlp" ? result : null, null);
+        updateModelCard("text-lr", message.model_type === "lr" ? result : null, null);
+        textAlertBox.innerHTML = `<div class="alert alert-success">✅ Nhận kết quả realtime qua WebSocket (${message.model_type.toUpperCase()}).</div>`;
+      };
+      socket.onerror = () => {
+        textAlertBox.innerHTML = `<div class="alert alert-error">❌ Không kết nối được WebSocket. Nếu server bật JWT, hãy dùng client kèm token.</div>`;
+      };
+      socket.onclose = () => {
+        streamButton.disabled = false;
+        streamButton.textContent = "📡 Dự đoán qua WebSocket";
+      };
     });
 
     // ---------------- TAB 2: BATCH CSV UPLOAD & MINI-COLAB ----------------

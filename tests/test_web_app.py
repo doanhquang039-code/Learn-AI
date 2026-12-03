@@ -14,11 +14,14 @@ from fastapi.testclient import TestClient
 from generate_analysis import save_generalization_evaluation
 from web_app import (
     app,
+    create_access_token,
     get_model_bundle,
     get_model_bundles,
     parse_feature_csv,
     parse_feature_xlsx,
     parse_feature_text,
+    stream_features,
+    verify_access_token,
 )
 
 
@@ -44,6 +47,41 @@ def make_xlsx(rows, header=False):
 
 
 class WebAppTests(unittest.TestCase):
+    def test_stream_feature_validation(self):
+        features = stream_features([0.0] * 561)
+        self.assertEqual(features.shape, (1, 561))
+        with self.assertRaisesRegex(ValueError, "561"):
+            stream_features([0.0] * 560)
+        with self.assertRaisesRegex(ValueError, "NaN"):
+            stream_features([0.0] * 560 + [float("nan")])
+
+    def test_websocket_stream_returns_prediction_and_validation_error(self):
+        with TestClient(app) as client:
+            with client.websocket_connect("/ws/predict") as socket:
+                ready = socket.receive_json()
+                self.assertEqual(ready["type"], "ready")
+                self.assertEqual(ready["feature_count"], 561)
+
+                socket.send_json({"request_id": "ok-1", "features": [0.0] * 561, "model_type": "mlp"})
+                result = socket.receive_json()
+                self.assertEqual(result["type"], "prediction")
+                self.assertEqual(result["request_id"], "ok-1")
+                self.assertIn(result["result"]["prediction"], result["result"]["probabilities"])
+
+                socket.send_json({"features": [0.0] * 560, "model_type": "mlp"})
+                error = socket.receive_json()
+                self.assertEqual(error["type"], "error")
+                self.assertIn("561", error["detail"])
+
+    def test_jwt_requires_secret_and_validates_when_configured(self):
+        with patch("web_app.JWT_SECRET", "test-secret"):
+            token = create_access_token("alice", "operator", expires_in=60)
+            claims = verify_access_token(token, ("operator",))
+            self.assertEqual(claims["sub"], "alice")
+            self.assertEqual(claims["role"], "operator")
+            with self.assertRaises(ValueError):
+                verify_access_token(token, ("admin",))
+
     def test_parser_accepts_header_and_headerless_csv(self):
         samples = [[float(index) / 1000 for index in range(561)]]
 

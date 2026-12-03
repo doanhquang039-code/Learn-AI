@@ -155,3 +155,20 @@ server = subprocess.Popen([
 time.sleep(2)
 print(eval_js("google.colab.kernel.proxyPort(8000)"))
 ```
+
+## Realtime WebSocket and JWT/RBAC
+
+`ws://127.0.0.1:8000/ws/predict` accepts one already-extracted UCI HAR window
+at a time (exactly 561 finite numeric features) and responds on the same socket.
+The protocol emits `ready`, `prediction`, or `error`; `request_id` is echoed so
+a client can match responses while sending successive windows.
+
+```json
+{"request_id":"window-1","model_type":"mlp","features":[0.0, "... 560 more numbers"]}
+```
+
+Local development stays frictionless: no token is needed unless `JWT_SECRET` is
+set. For a shared deployment set `JWT_SECRET`, `API_USERNAME`, and
+`API_PASSWORD`. Obtain a token from `POST /api/auth/token` and pass it as
+`/ws/predict?token=<access_token>`. The streaming route accepts only
+`operator` and `admin` JWT roles; `viewer` cannot send inference requests.
